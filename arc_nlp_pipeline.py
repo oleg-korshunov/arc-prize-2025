@@ -20,7 +20,7 @@ class TrainConfig:
     d_model: int = 256
     nhead: int = 8
     num_layers: int = 8
-    dim_ff: int = 1024
+    dim_ff: int = 512
     dropout: float = 0.1
     lr: float = 3e-4
     weight_decay: float = 0.01
@@ -143,6 +143,30 @@ class Tokenizer:
             i += 1
             rows.append(row)
         return Grid(rows)
+
+    # >>> НОВОЕ: кодируем только выходную часть так, как она генерится моделью
+    def encode_query_output_tokens(self, out: Grid, with_eos: bool = True) -> List[int]:
+        seq = [Vocab.OUT_START, Vocab.width(out.w), Vocab.height(out.h)]
+        for r in out.grid:
+            seq.append(Vocab.IN_START)
+            seq += [Vocab.color(c) for c in r]
+            seq.append(Vocab.ROW)
+        if with_eos:
+            seq.append(Vocab.EOS)
+        return seq
+
+    # >>> НОВОЕ: достаём только сгенерированный хвост после QUERY, обрезая по EOS
+    def extract_generated_tail(self, tokens: List[int]) -> List[int]:
+        i = self.find_query_out_start(tokens)
+        tail = tokens[i:]
+        # обрезаем всё после первого EOS (включая его)
+        try:
+            j = tail.index(Vocab.EOS)
+            tail = tail[: j + 1]
+        except ValueError:
+            # если EOS нет, оставляем как есть (можно также принудительно добавить EOS)
+            pass
+        return tail
 
 
 def build_prefix_lm_mask(tokens: List[int]):
@@ -406,29 +430,84 @@ def make_training_sequences(tok: Tokenizer, tasks: List[ArcTask]) -> List[List[i
 
 
 @torch.no_grad()
+def greedy_matches_gold_tail(trainer: ARCTrainer, demos, query_inp, gold_tail: List[int]) -> bool:
+    # Гарантируем eval-режим
+    trainer.model.eval()
+
+    # Префикс до начала генерации
+    seq = trainer.tok.pack_task(demos, query_inp)
+    gen_start = trainer.tok.find_query_out_start(seq)
+    seq = seq[:gen_start]
+    x = torch.tensor(seq, dtype=torch.long, device=trainer.device).unsqueeze(0)
+
+    # генерим максимум до длины эталона
+    steps = len(gold_tail)
+    for k in range(steps):
+        # маска по текущей длине
+        mask = build_prefix_lm_mask(x[0].tolist()).to(trainer.device)
+        logits = trainer.model(x, mask)[0, -1]
+
+        allowed = allowed_next_tokens(x[0].tolist())
+        if allowed is not None:
+            filtered = torch.full_like(logits, float("-inf"))
+            idxs = torch.tensor(allowed, dtype=torch.long, device=logits.device)
+            filtered[idxs] = logits[idxs]
+            logits = filtered
+
+        # greedy
+        if torch.isinf(logits).all():
+            next_id = Vocab.EOS
+        else:
+            next_id = int(torch.argmax(logits))
+
+        # раннее сравнение с эталоном
+        if next_id != gold_tail[k]:
+            return False
+
+        # дописываем токен и продолжаем
+        x = torch.cat([x, torch.tensor([[next_id]], dtype=torch.long, device=trainer.device)], dim=1)
+
+        # если и модель, и эталон дали EOS — успех и ранний выход
+        if next_id == Vocab.EOS:
+            # если EOS раньше, чем k==steps-1, значит gold_tail тоже EOS на этом месте → уже совпали
+            return True
+
+    # если модель ровно повторила gold_tail целиком (включая финальный EOS) — успех
+    return True
+
+
+@torch.no_grad()
 def evaluate_exact_match(trainer: ARCTrainer, tasks: List[ArcTask]) -> Dict[str, Any]:
+    trainer.model.eval()
     correct, total = 0, 0
+    tok = trainer.tok
+
+    gold_tails: Dict[str, List[int]] = {}
+
     for t in tqdm(tasks):
         if t.target_out is None:
             continue
-        gen = trainer.generate(t.demos, t.query_inp)
-        try:
-            pred = trainer.tok.decode_query_output(gen)
-        except Exception:
-            total += 1
-            continue
-        if pred.grid == t.target_out.grid:
-            correct += 1
+        if t.task_id not in gold_tails:
+            gold_tails[t.task_id] = tok.encode_query_output_tokens(t.target_out)  # содержит EOS
+
+        ok = greedy_matches_gold_tail(trainer, t.demos, t.query_inp, gold_tails[t.task_id])
+        correct += int(ok)
         total += 1
+
     return {"acc": correct / max(1, total), "n": total}
 
 
 @torch.no_grad()
 def evaluate_task_level(trainer: ARCTrainer, tasks: List[ArcTask]) -> Dict[str, Any]:
+    trainer.model.eval()
+    tok = trainer.tok
+
     groups: Dict[str, List[ArcTask]] = defaultdict(list)
     for t in tasks:
         tid = t.task_id.split("::")[0]
         groups[tid].append(t)
+
+    gold_tails: Dict[str, List[int]] = {}
 
     correct = 0
     for tid, tt in groups.items():
@@ -437,17 +516,21 @@ def evaluate_task_level(trainer: ARCTrainer, tasks: List[ArcTask]) -> Dict[str, 
             if t.target_out is None:
                 ok = False
                 break
-            gen = trainer.generate(t.demos, t.query_inp)
-            try:
-                pred = trainer.tok.decode_query_output(gen)
-            except Exception:
+
+            # кэшируем эталонный хвост с EOS
+            gt = gold_tails.get(t.task_id)
+            if gt is None:
+                gt = tok.encode_query_output_tokens(t.target_out)  # включает EOS
+                gold_tails[t.task_id] = gt
+
+            # быстрый матчинг с ранним прерыванием и steps = len(gt)
+            if not greedy_matches_gold_tail(trainer, t.demos, t.query_inp, gt):
                 ok = False
                 break
-            if pred.grid != t.target_out.grid:
-                ok = False
-                break
+
         if ok:
             correct += 1
+
     return {"acc": correct / max(1, len(groups)), "n": len(groups)}
 
 
